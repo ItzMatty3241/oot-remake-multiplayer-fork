@@ -4,7 +4,6 @@
 #include "coop_off_frame.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -116,26 +115,18 @@ bool MemoryLineDue(std::uint64_t now_ms, std::uint64_t& next_ms) {
 
 #ifdef _WIN32
 std::string ProcessMemoryText() {
-    // (kernel32's K32 names and HeapSummary looked up by name: no psapi link, and builds whose headers lack them)
+    // (kernel32's K32 names looked up by name: no psapi link, and builds whose headers lack them)
     struct Counters {   // PROCESS_MEMORY_COUNTERS_EX
         DWORD cb;
         DWORD PageFaultCount;
         SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
             QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage;
     };
-    struct Summary {   // HEAP_SUMMARY
-        DWORD cb;
-        SIZE_T cbAllocated, cbCommitted, cbReserved, cbMaxReserve;
-    };
     using MemoryInfo = BOOL(WINAPI*)(HANDLE, Counters*, DWORD);
-    using HeapSummaryFn = BOOL(WINAPI*)(HANDLE, DWORD, Summary*);
     HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
     const auto info = kernel ? reinterpret_cast<MemoryInfo>(
                                    reinterpret_cast<void*>(GetProcAddress(kernel, "K32GetProcessMemoryInfo")))
                              : nullptr;
-    const auto summary = kernel ? reinterpret_cast<HeapSummaryFn>(
-                                      reinterpret_cast<void*>(GetProcAddress(kernel, "HeapSummary")))
-                                : nullptr;
     const auto mb = [](std::uint64_t bytes) { return std::to_string(bytes / (1024 * 1024)) + " MB"; };
     std::string out = "process:";
     Counters c{};
@@ -145,31 +136,52 @@ std::string ProcessMemoryText() {
     } else {
         out += " (memory counters not read)";
     }
-    Summary h{};
-    h.cb = sizeof h;
-    if (summary != nullptr && summary(GetProcessHeap(), 0, &h)) {
-        out += ", heap allocated " + mb(h.cbAllocated) + ", committed " + mb(h.cbCommitted);
-    }
-    // Row 271: every heap of the process (the C runtime's, which holds all of co-op's and Longshot's own allocations,
-    // and the ones the graphics driver and other DLLs made), then what private holds outside them: memory taken
-    // straight from Windows (Longshot's guest memory and Vulkan blocks, the driver's pipelines, thread stacks).
-    if (summary != nullptr) {
-        std::array<HANDLE, 256> heaps{};
-        const DWORD n = GetProcessHeaps(static_cast<DWORD>(heaps.size()), heaps.data());
-        std::uint64_t allocated = 0, committed = 0;
-        for (DWORD i = 0; i < n && i < heaps.size(); ++i) {
-            Summary s{};
-            s.cb = sizeof s;
-            if (summary(heaps[i], 0, &s)) {
-                allocated += s.cbAllocated;
-                committed += s.cbCommitted;
-            }
-        }
-        out += "; all " + std::to_string(n) + " heaps: allocated " + mb(allocated) + ", committed " + mb(committed);
-        if (c.PrivateUsage != 0) {
-            out += "; outside the heaps " + mb(c.PrivateUsage > committed ? c.PrivateUsage - committed : 0);
-        }
-    }
+    // DISABLED: the heap numbers below froze the whole game for 3.4 to 4.9 s once a minute, solo too (and every 30 s
+    // more while hosting, through the host's memory line).
+    // Why: HeapSummary takes a heap's lock and keeps it while it walks every block of that heap. The game's process
+    // heap holds 3208 to 3790 MB, and the code walked it twice (once for the process heap, once again in the loop over
+    // every heap). For the whole walk, every game thread that allocated or freed memory through that heap waited for
+    // the lock: no frames, no controller reads ("hid: the game read no controller for X s"), audio out of sync.
+    // Reading the line on a thread of its own (row 292) did not help: the lock is the heap's, not the frame's.
+    // Found: in 5 session logs each of the 272 "coop: memory:" lines came right before a freeze of 3.4 to 4.9 s, 60 s
+    // apart, and no freeze of 3 s or more came without one. A test program on the same PC (a 3600 MB heap) showed the
+    // walks taking 1.1 s while another thread's 20 KB allocations waited the whole time. The private, working set and
+    // handle count reads above and below take about 0.01 ms and take no heap lock.
+    // Kept for reference only. Do not turn it back on in a line that runs on a timer (it also needs <array> again).
+    //
+    // struct Summary {   // HEAP_SUMMARY
+    //     DWORD cb;
+    //     SIZE_T cbAllocated, cbCommitted, cbReserved, cbMaxReserve;
+    // };
+    // using HeapSummaryFn = BOOL(WINAPI*)(HANDLE, DWORD, Summary*);
+    // const auto summary = kernel ? reinterpret_cast<HeapSummaryFn>(
+    //                                   reinterpret_cast<void*>(GetProcAddress(kernel, "HeapSummary")))
+    //                             : nullptr;
+    // Summary h{};
+    // h.cb = sizeof h;
+    // if (summary != nullptr && summary(GetProcessHeap(), 0, &h)) {
+    //     out += ", heap allocated " + mb(h.cbAllocated) + ", committed " + mb(h.cbCommitted);
+    // }
+    // // Row 271: every heap of the process (the C runtime's, which holds all of co-op's and Longshot's own allocations,
+    // // and the ones the graphics driver and other DLLs made), then what private holds outside them: memory taken
+    // // straight from Windows (Longshot's guest memory and Vulkan blocks, the driver's pipelines, thread stacks).
+    // if (summary != nullptr) {
+    //     std::array<HANDLE, 256> heaps{};
+    //     const DWORD n = GetProcessHeaps(static_cast<DWORD>(heaps.size()), heaps.data());
+    //     std::uint64_t allocated = 0, committed = 0;
+    //     for (DWORD i = 0; i < n && i < heaps.size(); ++i) {
+    //         Summary s{};
+    //         s.cb = sizeof s;
+    //         if (summary(heaps[i], 0, &s)) {
+    //             allocated += s.cbAllocated;
+    //             committed += s.cbCommitted;
+    //         }
+    //     }
+    //     out += "; all " + std::to_string(n) + " heaps: allocated " + mb(allocated) + ", committed " + mb(committed);
+    //     if (c.PrivateUsage != 0) {
+    //         out += "; outside the heaps " + mb(c.PrivateUsage > committed ? c.PrivateUsage - committed : 0);
+    //     }
+    // }
     using HandleCount = BOOL(WINAPI*)(HANDLE, PDWORD);
     const auto count = kernel ? reinterpret_cast<HandleCount>(
                                     reinterpret_cast<void*>(GetProcAddress(kernel, "GetProcessHandleCount")))
@@ -430,7 +442,7 @@ void Menu::RunHost(HostJob job) {
             }
         }
         auto memory_said = std::chrono::steady_clock::now();
-        CoopOffFrame::Slot memory_read;   // row 292: the process's memory read off the service loop (every heap summed)
+        CoopOffFrame::Slot memory_read;   // row 292: the process's memory read off the service loop
         while (!stop_) {
             host.set_ngplus(hooks_.ngplus_level ? hooks_.ngplus_level() : 0);   // (Navi) New Game+ (Hooks)
             host.service(kRoundMs);
